@@ -14,6 +14,25 @@ func enableLaunchAtLoginOnFirstRun() {
     try? SMAppService.mainApp.register()
 }
 
+/// Yellow warning triangle shown in the menu bar while a required permission is missing.
+func warningIcon() -> NSImage? {
+    let cfg = NSImage.SymbolConfiguration(pointSize: 15, weight: .medium)
+        .applying(.init(paletteColors: [.black, .systemYellow]))
+    let img = NSImage(systemSymbolName: "exclamationmark.triangle.fill", accessibilityDescription: "Permission needed")?
+        .withSymbolConfiguration(cfg)
+    img?.isTemplate = false
+    return img
+}
+
+/// Relaunches the app (macOS only applies some permission changes to a fresh process).
+func relaunch() {
+    let p = Process()
+    p.executableURL = URL(fileURLWithPath: "/bin/sh")
+    p.arguments = ["-c", "sleep 1; open \"$0\"", Bundle.main.bundlePath]
+    try? p.run()
+    NSApp.terminate(nil)
+}
+
 let screenshotsFolder: URL = {
     let url = FileManager.default.homeDirectoryForCurrentUser
         .appendingPathComponent("Pictures/SnipTab", isDirectory: true)
@@ -129,6 +148,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     var statusItem: NSStatusItem!
     var preview: PreviewPanel?
     var capturing = false
+    /// Set once a capture succeeds; CGPreflightScreenCaptureAccess can stay stale until relaunch.
+    var captureWorked = false
+    var permissionMissing = false
+    var showingCheckmark = false
 
     func applicationDidFinishLaunching(_ n: Notification) {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
@@ -141,9 +164,45 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             button.sendAction(on: [.leftMouseUp, .rightMouseUp])
         }
         enableLaunchAtLoginOnFirstRun()
+
+        checkPermission()
+        let t = Timer(timeInterval: 2, repeats: true) { [weak self] _ in self?.checkPermission() }
+        RunLoop.main.add(t, forMode: .common)
     }
 
+    // MARK: Permission
+
+    /// Screen Recording permission. Without it screencapture shows the selection UI but saves
+    /// nothing, so nothing reaches the clipboard. Show a yellow warning icon instead of failing silently.
+    func checkPermission() {
+        let missing = !CGPreflightScreenCaptureAccess() && !captureWorked
+        guard missing != permissionMissing else { return }
+        permissionMissing = missing
+        statusItem.button?.toolTip = missing
+            ? "SnipTab — Screen Recording permission is off. Click to fix."
+            : "SnipTab — click to capture an area, double-click for the full screen, right-click for options"
+        if !showingCheckmark { setIcon("scissors") }
+    }
+
+    @objc func fixPermission() {
+        // Clear a stale/denied entry so macOS asks again, then open the right Settings pane.
+        let reset = Process()
+        reset.executableURL = URL(fileURLWithPath: "/usr/bin/tccutil")
+        reset.arguments = ["reset", "ScreenCapture", Bundle.main.bundleIdentifier ?? "local.sniptab"]
+        try? reset.run()
+        reset.waitUntilExit()
+        CGRequestScreenCaptureAccess()
+        NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture")!)
+    }
+
+    @objc func restartApp() { relaunch() }
+
     func setIcon(_ symbol: String) {
+        showingCheckmark = symbol == "checkmark"
+        if permissionMissing && !showingCheckmark {
+            statusItem.button?.image = warningIcon()
+            return
+        }
         let img = NSImage(systemSymbolName: symbol, accessibilityDescription: "SnipTab")?
             .withSymbolConfiguration(.init(pointSize: 15, weight: .medium))
         img?.isTemplate = true   // adapts to light/dark menu bar
@@ -155,7 +214,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc func statusClicked() {
         let e = NSApp.currentEvent
-        if e?.type == .rightMouseUp || e?.modifierFlags.contains(.control) == true || e?.modifierFlags.contains(.option) == true {
+        if permissionMissing || e?.type == .rightMouseUp || e?.modifierFlags.contains(.control) == true || e?.modifierFlags.contains(.option) == true {
             pendingClick?.cancel()
             showMenu()
             return
@@ -188,6 +247,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             i.target = self
             if let symbol { i.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil) }
             m.addItem(i)
+        }
+        if permissionMissing {
+            let warn = NSMenuItem(title: "Screen Recording permission is off", action: nil, keyEquivalent: "")
+            warn.image = warningIcon()
+            m.addItem(warn)
+            add("Fix Permission…", #selector(fixPermission), symbol: "wrench.and.screwdriver")
+            add("Restart SnipTab (after enabling)", #selector(restartApp), symbol: "arrow.clockwise")
+            m.addItem(.separator())
         }
         add("Capture Area", #selector(menuArea), symbol: "crop")
         add("Capture Window", #selector(menuWindow), symbol: "macwindow")
@@ -254,7 +321,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func finished(_ url: URL) {
         capturing = false
         guard FileManager.default.fileExists(atPath: url.path),
-              let img = NSImage(contentsOf: url) else { return }   // cancelled with Esc
+              let img = NSImage(contentsOf: url) else {
+            // Cancelled with Esc — or blocked because Screen Recording permission is missing.
+            if !CGPreflightScreenCaptureAccess() { captureWorked = false; checkPermission() }
+            return
+        }
+        if !captureWorked { captureWorked = true; checkPermission() }
 
         NSPasteboard.general.clearContents()
         NSPasteboard.general.writeObjects([img])   // ready to paste anywhere
